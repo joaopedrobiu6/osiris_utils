@@ -89,6 +89,11 @@ class FFT_Diagnostic(Diagnostic):
         self._name = f"FFT[{diagnostic._name}, {fft_axis}]"
         self._fft_axis = fft_axis
         self._axes = [fft_axis] if isinstance(fft_axis, int) else list(fft_axis)  # OSIRIS axes: 0 = time, 1..3 = space
+        # A transformed axis is in k (or omega) space: a cell/time-step offset means nothing there.
+        if any(ax != 0 for ax in self._axes):
+            self._offset_x = None
+        if 0 in self._axes:
+            self._offset_t = None
 
         self._assume_periodic = assume_periodic
         self._detrend = detrend

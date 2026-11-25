@@ -124,6 +124,8 @@ _GRID_ATTRS = [
     "_maxiter",
     "_tunits",
     "_type",
+    "_offset_x",
+    "_offset_t",
 ]
 
 #: What an arithmetic result carries over from its left operand on top of the grid.
@@ -135,6 +137,20 @@ __all__ = ["Diagnostic", "which_quantities"]
 # Capped well below cpu_count to avoid overwhelming parallel filesystems (Lustre/GPFS on HPC).
 # Concurrent HDF5 reads benefit from ~16-32 threads; beyond that, filesystem contention dominates.
 _MAX_IO_WORKERS = 32
+
+
+def _common_offsets(a: Diagnostic, b: Diagnostic) -> tuple[np.ndarray | None, float | None]:
+    """``(offset_x, offset_t)`` of a result built from *a* and *b*.
+
+    An offset survives only when both inputs carry the same one (``offset_x``
+    compared per axis); otherwise it is None.  Never one input's offset over
+    the other's: mixing E (``OFFSET_T = 0``) with J (-0.5) has no single time.
+    """
+    ox_a, ox_b = a._offset_x, b._offset_x
+    same_x = ox_a is not None and ox_b is not None and np.shape(ox_a) == np.shape(ox_b) and np.allclose(ox_a, ox_b)
+    ot_a, ot_b = a._offset_t, b._offset_t
+    same_t = ot_a is not None and ot_b is not None and np.isclose(ot_a, ot_b)
+    return (ox_a if same_x else None), (ot_a if same_t else None)
 
 
 def which_quantities():
@@ -261,6 +277,8 @@ class Diagnostic:
         self._iter_stride: int | None = None  # iterations per unit of file index
         self._maxiter: int | None = None
         self._tunits: str | None = None  # time units
+        self._offset_x: np.ndarray | None = None  # OSIRIS OFFSET_X: stored-point position in cells, (dim,)
+        self._offset_t: float | None = None  # OSIRIS OFFSET_T: data time relative to TIME, in units of dt
         self._data: np.ndarray | None = None  # populated by load_all()
         self._type: str | None = None
         self._path: str | None = None  # dump directory (file-backed only)
@@ -435,6 +453,8 @@ class Diagnostic:
                     self._iter = dump.iter
                     self._tunits = dump.time[1]
                     self._type = dump.type
+                    self._offset_x = dump.offset_x
+                    self._offset_t = dump.offset_t
                     self._build_iteration_axis(path_file, dump.iter)
                     found_file = True
                     break
@@ -795,6 +815,7 @@ class Diagnostic:
         # Determine iteration count - set as minimum of both diagnostics if both are Diagnostics
         if isinstance(other, Diagnostic):
             result._maxiter = min(self._maxiter, other._maxiter)
+            result._offset_x, result._offset_t = _common_offsets(self, other)
         else:
             result._maxiter = self._maxiter
 
@@ -958,12 +979,15 @@ class Diagnostic:
                 sim_group.attrs.create("DT", [self._dt])
                 sim_group.attrs.create("NDIMS", [self._dim])
 
-                # Set file attributes
-                f.attrs.create("TIME", [self.time(i)[0]])
-                f.attrs.create(
-                    "TIME UNITS",
-                    [(np.bytes_(self.time(i)[1].encode()) if self.time(i)[1] else np.bytes_(b""))],
-                )
+                # Set file attributes.  TIME is the unshifted ITER*dt, as OSIRIS
+                # writes it: OFFSET_T is stored next to it and re-applied on read.
+                t_raw, tunits = self.time_raw(i)
+                f.attrs.create("TIME", [t_raw])
+                f.attrs.create("TIME UNITS", [np.bytes_(tunits.encode()) if tunits else np.bytes_(b"")])
+                if self._offset_x is not None:
+                    f.attrs.create("OFFSET_X", np.asarray(self._offset_x, dtype=float))
+                if self._offset_t is not None:
+                    f.attrs.create("OFFSET_T", [float(self._offset_t)])
                 f.attrs.create("ITER", [int(self.iterations[i])])
                 f.attrs.create("NAME", [np.bytes_(str(self._name or savename).encode())])
                 f.attrs.create("TYPE", [np.bytes_(str(self._type or "grid").encode())])
@@ -1162,17 +1186,67 @@ class Diagnostic:
         return self._file_list
 
     def time(self, index) -> list[float | str]:
-        """Physical time of frame *index*.
+        """Time the data of frame *index* represents: ``(ITER + OFFSET_T) * dt``.
 
-        Uses the per-frame iteration axis, so it stays correct for burst dumps
-        (unequally spaced frames).  For a regular run
-        ``iterations[index] == index * ndump`` and this reduces to the historical
-        ``index * dt * ndump``.
+        This is :meth:`time_raw` (the file's ``TIME`` attribute, ``ITER * dt``)
+        shifted by ``offset_t * dt``; a missing ``OFFSET_T`` counts as 0, so for
+        such runs both are equal.  Uses the per-frame iteration axis, so it stays
+        correct for burst dumps (unequally spaced frames).
+
+        Caveats: native OSIRIS labels UDIST with ``OFFSET_T = -0.5`` although
+        its moments are deposited at ``x^n`` with ``p^{n-1/2}``, so that label is
+        nominal; on the dev-jb-cent branch the first field dump after a restart
+        or load-balance repartition is really at ``t^n`` but is still labelled
+        -0.5.  Offsets are read once from the sample dump (like ``dx``), so they
+        are per run rather than per file, and time-averaged reports (``n_tavg``)
+        carry their own ``OFFSET_T``.
+        """
+        t_raw, tunits = self.time_raw(index)
+        return [t_raw + (self._offset_t or 0.0) * self._dt, tunits]
+
+    def time_raw(self, index) -> list[float | str]:
+        """The file's ``TIME`` of frame *index*, ``ITER * dt``, without the ``OFFSET_T`` shift.
+
+        For a regular run ``iterations[index] == index * ndump`` and this
+        reduces to the historical ``index * dt * ndump``.
         """
         iterations = self._iterations
         if iterations is not None and self._dt is not None:
             return [float(iterations[index]) * self._dt, self._tunits]
         return [index * self._dt * self._ndump, self._tunits]
+
+    @property
+    def offset_x(self) -> np.ndarray | None:
+        """OSIRIS ``OFFSET_X``: position of the stored points inside their cell, in cells, shape (dim,).
+
+        None when the files carry no ``OFFSET_X`` or when the inputs of a derived
+        diagnostic disagree.  See :attr:`x_centered`.
+        """
+        return self._offset_x
+
+    @property
+    def offset_t(self) -> float | None:
+        """OSIRIS ``OFFSET_T``: time of the data relative to ``TIME``, in units of dt.
+
+        None when the files carry no ``OFFSET_T`` or when the inputs of a derived
+        diagnostic disagree; :meth:`time` then falls back to the raw time.
+        """
+        return self._offset_t
+
+    @property
+    def x_centered(self) -> np.ndarray | list[np.ndarray]:
+        """Coordinates of the stored points: ``grid_min[d] + (i + offset_x[d]) * dx[d]`` per axis.
+
+        :attr:`x` is the same with offset 0 (cell left edges).  A missing
+        ``offset_x`` counts as 0.  Returned in the same shape as :attr:`x`
+        (one array in 1D, a list of arrays otherwise).
+        """
+        grid = np.atleast_2d(self._grid)  # (dim, 2)
+        dx = np.atleast_1d(self._dx).astype(float)  # (dim,)
+        nx = np.atleast_1d(self._nx)  # (dim,)
+        off = np.zeros(len(dx)) if self._offset_x is None else np.broadcast_to(np.asarray(self._offset_x, dtype=float), dx.shape)
+        axes = [grid[d, 0] + (np.arange(nx[d]) + off[d]) * dx[d] for d in range(len(dx))]
+        return axes[0] if len(axes) == 1 else axes
 
     @property
     def iterations(self) -> np.ndarray:
@@ -1270,3 +1344,11 @@ class Diagnostic:
     @label.setter
     def label(self, value: str) -> None:
         self._label = value
+
+    @offset_x.setter
+    def offset_x(self, value: np.ndarray | None) -> None:
+        self._offset_x = None if value is None else np.atleast_1d(np.asarray(value, dtype=float))
+
+    @offset_t.setter
+    def offset_t(self, value: float | None) -> None:
+        self._offset_t = None if value is None else float(value)

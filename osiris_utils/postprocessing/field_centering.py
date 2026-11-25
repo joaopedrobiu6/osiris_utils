@@ -108,6 +108,14 @@ class FieldCentering_Diagnostic(Diagnostic):
         component = self._original_name.lower().removeprefix("part_").removeprefix("ext_")
         self._center_axes_cached = _YEE_STAGGER[self._dim].get(component, ())
 
+        # Averaging cell i with cell i-1 moves the stored point half a cell
+        # back along every centered axis (native E1: OFFSET_X 1/2 -> 0).
+        if self._offset_x is not None:
+            offset_x = np.array(self._offset_x, dtype=float)
+            for ax_osiris in self._center_axes_cached:
+                offset_x[ax_osiris - 1] -= 0.5
+            self._offset_x = offset_x
+
     def _wraps(self, ax_osiris: int) -> bool:
         """Whether OSIRIS axis *ax_osiris* (1-indexed) is periodic for this diagnostic."""
         if isinstance(self._periodic, bool):

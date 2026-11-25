@@ -228,12 +228,19 @@ class OsirisGridFile(OsirisData):
             # already came from _load_attributes) throws every one of them away.
             self._units = self._label = None
             self._grid = self._nx = self._dx = self._x = self._axis = None
+            self._offset_x = self._offset_t = None
             self._data = self._read_dataset(dset, data_slice) if load_data else None
             self._close_file()
             return
 
         self._units = self._file.attrs["UNITS"][0].decode("utf-8")
         self._label = self._file.attrs["LABEL"][0].decode("utf-8")
+
+        # Staggering metadata (os-dutil-hdf5.f90): OFFSET_X in cells, one per
+        # dimension; OFFSET_T in units of DT.  OSIRIS omits either when unset.
+        attrs = self._file.attrs
+        self._offset_x = np.atleast_1d(np.asarray(attrs["OFFSET_X"], dtype=float)) if "OFFSET_X" in attrs else None
+        self._offset_t = float(np.asarray(attrs["OFFSET_T"]).ravel()[0]) if "OFFSET_T" in attrs else None
 
         axis = list(self._file["AXIS"].keys())
         if len(axis) == 1:
@@ -327,6 +334,16 @@ class OsirisGridFile(OsirisData):
     @property
     def axis(self):
         return self._axis
+
+    @property
+    def offset_x(self) -> np.ndarray | None:
+        """``OFFSET_X``: position of the stored points inside their cell, in cells, shape (dim,). None if absent."""
+        return self._offset_x
+
+    @property
+    def offset_t(self) -> float | None:
+        """``OFFSET_T``: time of the data relative to ``TIME``, in units of DT. None if absent."""
+        return self._offset_t
 
     @property
     def data(self):

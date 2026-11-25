@@ -165,8 +165,14 @@ def write_grid_file(
     dt: float = DT,
     ndump: int = NDUMP,
     grid: np.ndarray | None = None,
+    offset_x: np.ndarray | None = None,
+    offset_t: float | None = None,
 ) -> Path:
-    """Write one OSIRIS grid dump in the layout ``OsirisGridFile`` expects."""
+    """Write one OSIRIS grid dump in the layout ``OsirisGridFile`` expects.
+
+    ``offset_x`` / ``offset_t`` become the ``OFFSET_X`` / ``OFFSET_T`` root
+    attributes; like OSIRIS, nothing is written when they are None.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     data = np.asarray(data)
     ndims = data.ndim
@@ -186,6 +192,10 @@ def write_grid_file(
         _bytes_attr(f, "TYPE", "grid")
         _bytes_attr(f, "UNITS", units)
         _bytes_attr(f, "LABEL", label)
+        if offset_x is not None:
+            f.attrs.create("OFFSET_X", np.asarray(offset_x, dtype=float))
+        if offset_t is not None:
+            f.attrs.create("OFFSET_T", [float(offset_t)])
 
         # OSIRIS stores the array transposed relative to (x1, x2, ...) ordering
         f.create_dataset(name, data=data.T)
