@@ -1258,10 +1258,25 @@ class Diagnostic:
         return iterations
 
     @property
-    def centers(self) -> np.ndarray | list[np.ndarray]:
-        """Return the coordinate array(s) of the cell centers.
+    def centers(self) -> np.ndarray:
+        """Frame indices of the ordinary dumps (the burst-dump midpoints).
 
-        For 1D data, returns a single array. For >1D data, returns a list of arrays.
+        A frame is kept when its OSIRIS iteration is a multiple of the
+        ``time_step`` ``ndump``.  With burst dumps (``0, 1, 199, 200, 201, ...``)
+        these are the midpoint frames, where a centred in-burst time derivative
+        is defined, so ``centers[m]`` is the frame index holding dump ``m``.  For
+        a run without burst dumps every frame qualifies and this is
+        ``arange(maxiter)``.  These are time-frame indices, not spatial cell
+        centres.
+
+        The test uses ``ndump`` only: for a diagnostic with ``ndump_fac > 1``
+        the true midpoints are multiples of ``ndump * ndump_fac``, a subset of
+        what is returned.
+
+        Returns
+        -------
+        np.ndarray
+            1D ``int64`` array of frame indices, ascending.
         """
         iterations = self.iterations
         ndump = self._ndump if self._ndump else 1
